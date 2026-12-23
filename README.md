@@ -5,12 +5,13 @@ PC-Programm (Windows) mit Live-Kursen und automatischen **LONG-/SHORT-Signalen**
 ## Was es kann
 
 ### Startseite „Einstieg“
-- Die **besten Einstiege zuerst**: alle Werte der Watchlist werden geprüft und nach Qualität sortiert
-- Pro Gelegenheit: **LONG/SHORT**, **Sterne (1–5)**, **Einstiegszone** (auf Rücksetzer warten statt hinterherlaufen), **Stop**, **Ziel 1 und 2**, **gültig bis**, **Gründe** und **Positionsgröße**
-- **Ampel**: 🟢 jetzt einsteigen (Kurs in der Zone) · 🟡 auf Rücksetzer warten · 🔴 Finger weg (wichtige Wirtschaftsdaten in den nächsten 90 Minuten)
-- **Wirtschaftskalender**: wichtige Termine (Zinsentscheide, Inflation, Arbeitsmarkt) der nächsten 24 Stunden
-- **Benachrichtigung**, sobald ein Kurs in die Einstiegszone läuft (Glocke oben rechts einschalten)
-- Wenn nichts gut ist: „Gerade keine gute Gelegenheit“
+- Prüft im Hintergrund **rund 3.000 Werte** auf dem Tageschart: etwa 2.600 US-Aktien, über 300 europäische Aktien, alle gehandelten USDT-Coins von Binance, ETFs, Forex, Rohstoffe und Indizes
+- Zeigt **alle** Werte mit Signal, beste zuerst; weitere Karten laden beim Scrollen
+- Filter: Anlageklasse, Long/Short, „Nur jetzt einsteigen“, Suche
+- Pro Karte: Einstiegszone, Stop, Ziel, Sterne, Ampel, Gründe, Alter der Prüfung und frühere Treffer
+- Illiquide Aktien, Pennystocks und Stablecoins werden aussortiert
+- Ergebnisse werden gespeichert und sind beim nächsten Start sofort da
+- Quellen: SEC (Aktienliste), Yahoo Finance (Kurse), Binance (Krypto). Bei einem Abfragelimit pausiert der Scanner automatisch
 
 ### Terminal und Scanner
 

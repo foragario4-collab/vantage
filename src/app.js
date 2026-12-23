@@ -171,8 +171,10 @@
     if (m) return [m[1], m[2]];
     m = /^([A-Z]{3})=X$/.exec(sym);
     if (m) return ['USD', m[1]];
-    if (sym === '^GDAXI' || sym === '^STOXX50E' || /\.(DE|PA|AS|MI|VI|MC)$/.test(sym)) return ['EUR'];
+    if (/^\^(GDAXI|MDAXI|STOXX50E|FCHI|ATX|AEX|IBEX)$/.test(sym) || /\.(DE|PA|AS|MI|VI|MC)$/.test(sym)) return ['EUR'];
     if (sym === '^FTSE' || /\.L$/.test(sym)) return ['GBP'];
+    if (/\.SW$/.test(sym) || sym === '^SSMI') return ['CHF'];
+    if (/\.(CO|ST)$/.test(sym)) return [];
     if (sym === '^N225' || /\.T$/.test(sym)) return ['JPY'];
     return ['USD'];
   }
@@ -314,7 +316,8 @@
     const w = state.wl.find((x) => x.symbol === state.active);
     const cur = state.current && state.current.symbol === state.active ? state.current : null;
     const q = state.quotes[state.active];
-    $('h-name').textContent = (w && w.name) || (cur && cur.meta.name) || state.active || '—';
+    $('h-name').textContent = (w && w.name) || (mk.items.get(state.active) || {}).name || (cur && cur.meta.name) || state.active || '—';
+    $('wl-add').classList.toggle('hidden', !!w);
     const parts = [state.active];
     if (cur) {
       if (cur.meta.exchange) parts.push(cur.meta.exchange);
@@ -614,75 +617,74 @@
   // ---------- Darstellung: Einstieg ----------
   function renderLists(all) {
     if (all || state.view === 'scanner') renderScanner();
-    if (all || state.view === 'entry') renderEntry();
   }
 
-  const STATUS_TXT = { go: 'Jetzt einsteigen', wait: 'Auf Rücksetzer warten', stop: 'Finger weg' };
+  const STATUS_TXT = { go: 'Jetzt einsteigen', wait: 'Auf Rücksetzer warten', stop: 'Finger weg', old: 'Kurs nicht aktuell' };
   const starsHtml = (n) => `<span class="stars" title="${n} von 5">${'★'.repeat(n)}<i>${'★'.repeat(5 - n)}</i></span>`;
-  const ampel = (st) => `<span class="ampel ${st}"><i></i>${STATUS_TXT[st]}</span>`;
+  const CLASSES = [['all', 'Alle'], ['stock', 'Aktien'], ['crypto', 'Krypto'], ['etf', 'ETFs'], ['fx', 'Forex'], ['comm', 'Rohstoffe'], ['index', 'Indizes']];
+  const CLS_LABEL = { stock: 'Aktie', crypto: 'Krypto', etf: 'ETF', fx: 'Forex', comm: 'Rohstoff', index: 'Index' };
+  const PAGE = 60;
+  const mk = {
+    items: new Map(), status: null, cls: 'all', dir: 'all', go: false, find: '',
+    shown: PAGE, list: [], dirty: false, lastDraw: 0, timer: null, hover: false,
+  };
 
-  function entryItems() {
-    return state.wl
-      .map((w) => ({ w, s: state.scan[keyOf(w.symbol, state.tf)] }))
-      .filter((x) => x.s && x.s.setup)
-      .sort((a, b) => b.s.setup.rank - a.s.setup.rank);
+  function ageText(t) {
+    const m = Math.max(0, Math.round((Date.now() - t) / 60000));
+    if (m < 1) return 'gerade geprüft';
+    return m < 60 ? `geprüft vor ${m} Min.` : `geprüft vor ${Math.round(m / 60)} Std.`;
   }
 
-  function zoneText(su, ref) {
-    return `${fmtPrice(su.plan.zoneLo, ref)} – ${fmtPrice(su.plan.zoneHi, ref)}`;
+  /** Ampel: Wirtschaftstermine und Alter des Kurses gehen vor */
+  function marketStatus(r, now) {
+    if (highEvents(r.symbol, now - 15 * 60000, now + 90 * 60000).length) return 'stop';
+    if (now - r.t > 270 * 60000) return 'old';
+    return r.inZone ? 'go' : 'wait';
+  }
+  const STATUS_RANK = { go: 30, wait: 0, old: -500, stop: -1000 };
+
+  function marketList() {
+    const now = Date.now();
+    const q = mk.find.trim().toLowerCase();
+    const base = [];
+    const counts = { all: 0 };
+    for (const r of mk.items.values()) {
+      r.st = marketStatus(r, now);
+      if (mk.dir !== 'all' && r.signal !== mk.dir) continue;
+      if (mk.go && r.st !== 'go') continue;
+      if (q && !r.symbol.toLowerCase().includes(q) && !r.name.toLowerCase().includes(q)) continue;
+      counts.all++;
+      counts[r.cls] = (counts[r.cls] || 0) + 1;
+      if (mk.cls !== 'all' && r.cls !== mk.cls) continue;
+      r.rk = r.stars * 100 + STATUS_RANK[r.st] + Math.abs(r.score);
+      base.push(r);
+    }
+    base.sort((a, b) => b.rk - a.rk);
+    return { list: base, counts };
   }
 
-  function sizeText(su, cur) {
-    const acc = Number(state.acc);
-    const pct = Number(state.riskPct);
-    if (!(acc > 0) || !(pct > 0) || !(su.plan.risk > 0)) return '';
-    const riskAmt = (acc * pct) / 100;
-    const units = riskAmt / su.plan.risk;
-    const ud = units >= 100 ? 0 : units >= 1 ? 2 : 4;
-    return `Risiko <b>${fmtNum(riskAmt, 0)} ${esc(cur)}</b> → <b>${fmtNum(units, ud)}</b> Einh.`;
+  function sparkSvg(v, dir) {
+    const lo = Math.min(...v);
+    const span = Math.max(...v) - lo || 1;
+    const pts = v.map((y, i) => `${((i / (v.length - 1)) * 104).toFixed(1)},${(32 - ((y - lo) / span) * 30).toFixed(1)}`).join(' ');
+    return `<svg class="mc-spark" viewBox="0 0 104 34"><polyline points="${pts}" fill="none" stroke="${dir > 0 ? '#30d158' : '#ff453a'}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
   }
 
-  function entryCard({ w, s }, i) {
-    const su = s.setup;
-    const p = su.plan;
-    const ref = su.price;
+  function marketCard(r) {
+    const p = r.plan;
+    const ref = r.price;
     const rel = (v) => fmtPct(((v - p.entry) / p.entry) * 100);
-    const verb = su.dir > 0 ? 'Kaufen zwischen' : 'Verkaufen (Short) zwischen';
-    let where;
-    if (su.status === 'stop') where = `Kurs jetzt ${fmtPrice(ref)}`;
-    else if (su.inZone) where = `Kurs jetzt ${fmtPrice(ref)} · in der Zone`;
-    else where = `Kurs jetzt ${fmtPrice(ref)} · noch ${nf(2).format(su.distPct)} % ${su.dir > 0 ? 'über' : 'unter'} der Zone`;
-    let warn = '';
-    if (su.danger) warn = `<div class="ec-warn red">${esc(titleDE(su.danger.title))} (${esc(su.danger.country)}) ${fmtWhen(su.danger.time)} – vorher und kurz danach nicht einsteigen.</div>`;
-    else if (su.upcoming) warn = `<div class="ec-warn">Achtung: ${esc(titleDE(su.upcoming.title))} (${esc(su.upcoming.country)}) ${fmtWhen(su.upcoming.time)} – starke Bewegung möglich.</div>`;
-    return `<div class="card ecard ${su.status}" data-sym="${esc(w.symbol)}">
-      <div class="ec-head">
-        <div class="ec-rank">${i + 1}</div>
-        <div class="ec-title"><b>${esc(w.name)}</b><span>${esc(w.symbol)}</span></div>
-        <span class="ec-dir ${su.signal}">${su.signal}</span>
+    return `<div class="mcard ${r.st}" data-sym="${esc(r.symbol)}">
+      <div class="mc-top"><div class="mc-name"><b title="${esc(r.name)}">${esc(r.name)}</b><span>${esc(r.symbol)} · ${CLS_LABEL[r.cls]}</span></div>${pill(r.signal)}</div>
+      <div class="mc-mid"><div class="mc-price"><b>${fmtPrice(ref)}</b><span class="${r.chg >= 0 ? 'up' : 'down'}">${fmtPct(r.chg)}</span></div>${sparkSvg(r.spark, r.dir)}</div>
+      <div class="mc-row">${starsHtml(r.stars)}<span class="ampel ${r.st}"><i></i>${r.st === 'wait' && r.dir < 0 ? 'Auf Anstieg warten' : STATUS_TXT[r.st]}</span></div>
+      <div class="mc-zone"><span>${r.dir > 0 ? 'Kaufen zwischen' : 'Short zwischen'}</span><b>${fmtPrice(p.zoneLo, ref)} – ${fmtPrice(p.zoneHi, ref)}</b></div>
+      <div class="mc-lv">
+        <div><span>Stop <small>${rel(p.sl)}</small></span><b class="down">${fmtPrice(p.sl, ref)}</b></div>
+        <div><span>Ziel <small>${rel(p.tp1)}</small></span><b class="up">${fmtPrice(p.tp1, ref)}</b></div>
       </div>
-      <div class="ec-meta">${starsHtml(su.stars)}${ampel(su.status)}</div>
-      <div class="ec-zone"><span>${verb}</span><b>${zoneText(su, ref)}</b><small>${where}</small></div>
-      <div class="ec-levels">
-        <div><span>Stop</span><b class="down">${fmtPrice(p.sl, ref)}</b><small>${rel(p.sl)}</small></div>
-        <div><span>Ziel 1</span><b class="up">${fmtPrice(p.tp1, ref)}</b><small>${rel(p.tp1)}</small></div>
-        <div><span>Ziel 2</span><b class="up">${fmtPrice(p.tp2, ref)}</b><small>${rel(p.tp2)}</small></div>
-      </div>
-      <div class="ec-why"><span>Warum</span><ul>${su.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></div>
-      ${warn}
-      <div class="ec-foot"><span>Gültig bis <b>${fmtWhen(su.validUntil)}</b></span><span>${sizeText(su, s.currency)}</span></div>
-    </div>`;
-  }
-
-  function restRow({ w, s }, i) {
-    const su = s.setup;
-    return `<div class="rrow" data-sym="${esc(w.symbol)}">
-      <div class="ec-rank">${i + 1}</div>
-      <div class="nm"><b>${esc(w.name)}</b><span>${esc(w.symbol)}</span></div>
-      <div>${pill(su.signal)}</div>
-      <div>${starsHtml(su.stars)}</div>
-      <div>${ampel(su.status)}</div>
-      <div class="zone">${su.dir > 0 ? 'Kaufen' : 'Short'} ${zoneText(su, su.price)}</div>
+      <div class="mc-why">${esc(r.reasons.slice(0, 2).join(' · '))}</div>
+      <div class="mc-foot"><span>${ageText(r.t)}</span><span>${r.count ? `früher ${Math.round(r.winRate * r.count)} von ${r.count} im Plus` : 'keine früheren Signale'}</span></div>
     </div>`;
   }
 
@@ -702,37 +704,78 @@
       : '<span class="ev">Keine Termine mit hoher Auswirkung – ruhiges Umfeld</span>');
   }
 
-  function renderEntry() {
-    renderEvents();
-    const items = entryItems();
-    const top = items.filter((x) => x.s.setup.status !== 'stop').slice(0, 3);
-    const rest = items.filter((x) => !top.includes(x));
-    $('entry-sub').textContent = state.scanning
-      ? `Prüfe ${state.scanDone} von ${state.wl.length} Werten auf ${TF_LABEL[state.tf]} …`
-      : state.lastScan
-        ? `Zeitrahmen ${TF_LABEL[state.tf]} · ${state.wl.length} Werte geprüft um ${clock(state.lastScan).slice(0, 5)} · beste zuerst`
-        : 'Wird geprüft …';
-    const topEl = $('entry-top');
-    const restEl = $('entry-rest');
-    if (!top.length) {
-      topEl.style.display = 'block';
-      topEl.innerHTML = state.scanning || !state.lastScan
-        ? '<div class="card empty"><div class="spinner"></div><h3>Suche die besten Einstiege …</h3><p>Alle Werte deiner Watchlist werden gerade geprüft.</p></div>'
-        : `<div class="card empty"><div class="big">☕</div><h3>Gerade keine gute Gelegenheit</h3><p>Kein Wert hat im Moment ein klares Signal auf ${TF_LABEL[state.tf]}. Nicht traden ist auch ein Trade – das schützt dein Konto. Nächste Prüfung automatisch in 5 Minuten, oder probier einen anderen Zeitrahmen.</p></div>`;
-    } else {
-      topEl.style.display = '';
-      topEl.innerHTML = top.map(entryCard).join('');
+  function renderMarketStatus(counts) {
+    const st = mk.status;
+    const n = (v) => nf(0).format(v);
+    $('chips').innerHTML = CLASSES.map(([k, l]) => `<button class="chip${mk.cls === k ? ' on' : ''}" data-cls="${k}">${l}<em>${n(counts[k] || 0)}</em></button>`).join('');
+    let txt = 'Markt wird geprüft …';
+    if (st && st.total) {
+      txt = st.busy
+        ? `${n(st.done)} von ${n(st.total)} Werten geprüft · ${n(mk.items.size)} Einstiege gefunden`
+        : `${n(st.total)} Werte geprüft · ${n(mk.items.size)} Einstiege · beste zuerst`;
+      if (st.yahooPause) txt += ` · Aktienquelle pausiert bis ${clock(st.yahooPause).slice(0, 5)}`;
+      else if (st.yahooOk === false) txt += ' · Aktienquelle gerade nicht erreichbar';
+      if (st.binanceOk === false) txt += ' · Kryptoquelle gerade nicht erreichbar';
+      $('mprog-fill').style.width = `${(st.done / st.total) * 100}%`;
     }
-    restEl.innerHTML = rest.length
-      ? `<div class="card rest-card"><div class="rest-title">Weitere Kandidaten</div>${rest.map((x, i) => restRow(x, i + top.length)).join('')}</div>`
-      : '';
+    $('entry-sub').textContent = txt;
+    $('mprog').classList.toggle('done', !!(st && !st.busy));
+  }
+
+  /** keep = Liste nicht umsortieren, solange gelesen wird */
+  function renderEntry(keep) {
+    if (state.view !== 'entry') return;
+    renderEvents();
+    const { list, counts } = marketList();
+    renderMarketStatus(counts);
+    if (keep === true) return;
+    mk.list = list;
+    mk.dirty = false;
+    mk.lastDraw = Date.now();
+    $('mnew').classList.add('hidden');
+    $('mgrid').innerHTML = list.slice(0, mk.shown).map(marketCard).join('');
+    const busy = !mk.status || mk.status.busy;
+    const filtered = mk.cls !== 'all' || mk.dir !== 'all' || mk.go || mk.find.trim();
+    $('mempty').innerHTML = list.length ? '' : busy && !filtered
+      ? '<div class="card empty"><div class="spinner"></div><h3>Der Markt wird geprüft …</h3><p>Die ersten Einstiege erscheinen gleich, danach füllt sich die Seite laufend.</p></div>'
+      : `<div class="card empty"><h3>Keine passenden Einstiege</h3><p>${filtered ? 'Mit diesen Filtern gibt es gerade nichts. Wähle weniger Filter aus.' : 'Kein Wert hat gerade ein klares Signal. Abwarten schützt dein Konto.'}</p></div>`;
+  }
+
+  function moreCards() {
+    if (mk.shown >= mk.list.length) return;
+    const from = mk.shown;
+    mk.shown += PAGE;
+    $('mgrid').insertAdjacentHTML('beforeend', mk.list.slice(from, mk.shown).map(marketCard).join(''));
+  }
+
+  function redrawFromTop() {
+    mk.shown = PAGE;
+    $('entry-scroll').scrollTop = 0;
+    renderEntry();
+  }
+
+  function onMarket(patch) {
+    for (const r of patch.items || []) {
+      if (r.signal === 'NEUTRAL') mk.items.delete(r.symbol);
+      else mk.items.set(r.symbol, r);
+    }
+    mk.status = patch.status || mk.status;
+    if ((patch.items || []).length) mk.dirty = true;
+    if (state.view !== 'entry') return;
+    const reading = $('entry-scroll').scrollTop > 40 || mk.hover;
+    const due = Date.now() - mk.lastDraw > (mk.list.length < 12 ? 1200 : 5000);
+    if (mk.dirty && !reading && due) renderEntry();
+    else {
+      renderEntry(true);
+      $('mnew').classList.toggle('hidden', !(mk.dirty && reading && Date.now() - mk.lastDraw > 20000));
+    }
   }
 
   async function loadCalendar() {
     const r = await API.calendar().catch(() => null);
     state.calendarOk = !!(r && r.ok);
     if (r && r.ok) state.calendar = r.data;
-    if (state.view === 'entry') renderEvents();
+    if (state.view === 'entry') renderEntry();
   }
 
   // ---------- Laden ----------
@@ -874,8 +917,9 @@
     renderLists(true);
   }
 
-  function setTf(k) {
+  function setTf(k, sym) {
     if (k === state.tf) return;
+    if (sym) { state.active = sym; store.set('active', sym); }
     state.tf = k;
     store.set('tf', k);
     buildSegs();
@@ -892,6 +936,7 @@
     $('view-scanner').classList.toggle('hidden', v !== 'scanner');
     $('view-entry').classList.toggle('hidden', v !== 'entry');
     if (v === 'terminal') chart.resize();
+    if (v === 'entry') renderEntry();
     renderLists();
   }
 
@@ -905,7 +950,7 @@
   }
 
   function buildSegs() {
-    for (const id of ['tf', 'tf2', 'tf3']) {
+    for (const id of ['tf', 'tf2']) {
       const el = $(id);
       el.innerHTML = TFS.map((t) => `<button data-tf="${t.k}" class="${t.k === state.tf ? 'on' : ''}">${t.label}</button>`).join('');
     }
@@ -917,10 +962,50 @@
 
   document.querySelectorAll('#nav button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
   $('scan-now').addEventListener('click', () => runScan());
-  $('entry-refresh').addEventListener('click', () => runScan());
-  $('entry-scroll').addEventListener('click', (e) => {
+  $('entry-refresh').addEventListener('click', async () => {
+    const n = await API.marketRefresh().catch(() => 0);
+    toast(n ? `Die ${n} besten Einstiege werden neu geprüft` : 'Alles ist gerade erst geprüft worden');
+    redrawFromTop();
+  });
+  const scroller = $('entry-scroll');
+  scroller.addEventListener('click', (e) => {
     const el = e.target.closest('[data-sym]');
-    if (el) selectSymbol(el.getAttribute('data-sym'));
+    if (!el) return;
+    if (state.tf !== '1d') setTf('1d', el.getAttribute('data-sym'));
+    selectSymbol(el.getAttribute('data-sym'));
+  });
+  scroller.addEventListener('scroll', () => {
+    if (scroller.scrollTop + scroller.clientHeight > scroller.scrollHeight - 700) moreCards();
+  });
+  $('mgrid').addEventListener('mouseenter', () => { mk.hover = true; });
+  $('mgrid').addEventListener('mouseleave', () => { mk.hover = false; });
+  $('mnew').addEventListener('click', redrawFromTop);
+  $('chips').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-cls]');
+    if (b) { mk.cls = b.dataset.cls; redrawFromTop(); }
+  });
+  $('mdir').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-dir]');
+    if (!b) return;
+    mk.dir = b.dataset.dir;
+    $('mdir').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+    redrawFromTop();
+  });
+  $('only-go').addEventListener('click', () => {
+    mk.go = !mk.go;
+    $('only-go').classList.toggle('on', mk.go);
+    redrawFromTop();
+  });
+  let findTimer = null;
+  $('mfind').addEventListener('input', (e) => {
+    clearTimeout(findTimer);
+    findTimer = setTimeout(() => { mk.find = e.target.value; redrawFromTop(); }, 160);
+  });
+  $('wl-add').addEventListener('click', () => {
+    const cur = state.current && state.current.symbol === state.active ? state.current : null;
+    const m = mk.items.get(state.active);
+    addSymbol({ symbol: state.active, name: (m && m.name) || (cur && cur.meta.name) || state.active });
+    renderHeader();
   });
 
   const bell = $('bell');
@@ -1084,6 +1169,8 @@
   renderWatchlist();
   renderHeader();
   renderPlaceholders();
+  API.onMarket(onMarket);
+  API.marketGet().then((m) => { onMarket(m); renderEntry(); }).catch(() => {});
   setView('entry');
   loadActive(false);
   refreshQuotes();

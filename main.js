@@ -5,6 +5,7 @@ try {
   ({ autoUpdater } = require('electron-updater'));
 } catch (_) { /* Updater nicht verfügbar (z. B. beim Entwickeln) */ }
 const path = require('path');
+const { MarketScanner } = require('./market.js');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 const DEMO = process.env.VANTAGE_DEMO === '1';
@@ -91,15 +92,24 @@ async function yahooChart(symbol, interval, range) {
 }
 
 function binanceSymbol(symbol) {
-  const m = /^([A-Z0-9]{2,10})-USD$/.exec(symbol);
+  const m = /^([A-Z0-9]{1,15})-USD$/.exec(symbol);
   return m ? m[1] + 'USDT' : null;
+}
+
+// Öffentliche Kursdaten von Binance (ohne Konto), mit Ausweich-Adresse
+async function binanceGet(pathAndQuery) {
+  try {
+    return await getJson('https://data-api.binance.vision' + pathAndQuery);
+  } catch (err) {
+    if (/HTTP (400|429|418)/.test(String(err && err.message))) throw err;
+    return getJson('https://api.binance.com' + pathAndQuery);
+  }
 }
 
 async function binanceChart(symbol, tfKey) {
   const bs = binanceSymbol(symbol);
   if (!bs) throw new Error('Kein Krypto-Symbol');
-  const url = `https://api.binance.com/api/v3/klines?symbol=${bs}&interval=${TF[tfKey].binance}&limit=1000`;
-  const rows = await getJson(url);
+  const rows = await binanceGet(`/api/v3/klines?symbol=${bs}&interval=${TF[tfKey].binance}&limit=1000`);
   const candles = rows.map((k) => ({ t: Math.floor(k[0] / 1000), o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] }));
   const last = candles[candles.length - 1];
   return {
@@ -130,15 +140,17 @@ async function candlesFor(symbol, tfKey) {
   const tf = TF[tfKey];
   if (!tf) throw new Error('Unbekannter Zeitrahmen');
   if (DEMO) return demoChart(symbol, tfKey);
-  try {
-    const d = await yahooChart(symbol, tf.interval, tf.range);
-    if (!d.candles.length) throw new Error('Leere Daten');
-    if (tf.agg) d.candles = aggregate(d.candles, tf.agg);
-    return d;
-  } catch (err) {
-    if (binanceSymbol(symbol)) return binanceChart(symbol, tfKey);
-    throw err;
+  if (binanceSymbol(symbol)) {
+    // Yahoo führt unter demselben Kürzel teils andere Coins, deshalb zuerst Binance
+    try {
+      const b = await binanceChart(symbol, tfKey);
+      if (b.candles.length) return b;
+    } catch (_) { /* weiter mit Yahoo */ }
   }
+  const d = await yahooChart(symbol, tf.interval, tf.range);
+  if (!d.candles.length) throw new Error('Leere Daten');
+  if (tf.agg) d.candles = aggregate(d.candles, tf.agg);
+  return d;
 }
 
 ipcMain.handle('candles', async (_e, { symbol, tf }) => {
@@ -158,13 +170,9 @@ ipcMain.handle('quote', async (_e, { symbol }) => {
         const cs = d.candles;
         return { symbol, name: d.meta.name, price: cs[cs.length - 1].c, prevClose: cs[cs.length - 2].c, currency: 'USD' };
       }
-      let d;
-      try {
-        d = await yahooChart(symbol, '1d', '5d');
-      } catch (err) {
-        if (!binanceSymbol(symbol)) throw err;
-        d = await binanceChart(symbol, '1d');
-      }
+      let d = null;
+      if (binanceSymbol(symbol)) d = await binanceChart(symbol, '1d').catch(() => null);
+      if (!d || !d.candles.length) d = await yahooChart(symbol, '1d', '5d');
       const cs = d.candles;
       const price = typeof d.meta.price === 'number' ? d.meta.price : cs[cs.length - 1].c;
       const prevClose = cs.length >= 2 ? cs[cs.length - 2].c : null;
@@ -292,16 +300,24 @@ async function cryptoFlow(symbol) {
 }
 
 let secTickers = null;
-async function secCompany(ticker) {
+async function loadSecTickers() {
   if (!secTickers || Date.now() - secTickers.at > 86400000) {
     const j = await getJson('https://www.sec.gov/files/company_tickers.json', SEC_UA);
     const map = {};
+    const order = [];
     for (const k of Object.keys(j)) {
       const x = j[k];
-      if (x && x.ticker) map[String(x.ticker).toUpperCase()] = { cik: x.cik_str, title: x.title };
+      if (!x || !x.ticker) continue;
+      const t = String(x.ticker).toUpperCase();
+      if (!map[t]) order.push(t);
+      map[t] = { cik: x.cik_str, title: x.title };
     }
-    secTickers = { at: Date.now(), map };
+    secTickers = { at: Date.now(), map, order };
   }
+  return secTickers;
+}
+async function secCompany(ticker) {
+  await loadSecTickers();
   return secTickers.map[ticker.toUpperCase()] || null;
 }
 
@@ -504,6 +520,39 @@ ipcMain.handle('update-install', () => {
   return false;
 });
 
+// ---------- Markt-Scanner (Startseite) ----------
+let market = null;
+function startMarket() {
+  const demoSyms = Array.from({ length: 2600 }, (_, i) => {
+    const a = (n) => String.fromCharCode(65 + (n % 26));
+    return a(i / 676) + a(i / 26) + a(i) + 'X';
+  });
+  market = new MarketScanner({
+    fast: DEMO,
+    sleep: (ms) => sleep(Math.max(ms, DEMO ? 1 : 0)),
+    file: path.join(app.getPath('userData'), DEMO ? 'markt-demo.json' : 'markt.json'),
+    secList: async () => (DEMO ? demoSyms : (await loadSecTickers()).order),
+    yahoo: async (symbol) => {
+      const d = DEMO ? demoChart(symbol, '1d') : await yahooChart(symbol, '1d', '2y');
+      if (DEMO) d.candles.forEach((c) => { c.v *= 50000; });
+      return d;
+    },
+    binance: async (q) => {
+      if (!DEMO) return binanceGet(q);
+      if (q.includes('ticker')) {
+        return ['BTC', 'ETH', 'SOL', 'XRP', 'BNB', 'DOGE', 'ADA', 'LINK', 'AVAX', 'SUI'].map((b, i) => ({ symbol: b + 'USDT', quoteVolume: 1e9 - i, closeTime: Date.now() }));
+      }
+      const s = /symbol=([A-Z0-9]+)USDT/.exec(q)[1];
+      return demoChart(s + '-USD', '1d').candles.map((c) => [c.t * 1000, c.o, c.h, c.l, c.c, c.v]);
+    },
+    send: (patch) => { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('market', patch); },
+  });
+  market.start().catch(() => {});
+}
+ipcMain.handle('market-get', () => (market ? market.snapshot() : { items: [], status: { total: 0, done: 0, busy: true } }));
+ipcMain.handle('market-refresh', () => (market && market.hot ? market.refresh() : 0));
+app.on('before-quit', () => { if (market) market.save(); });
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1480,
@@ -534,6 +583,7 @@ function createWindow() {
 
 app.setAppUserModelId('at.vantage.terminal');
 app.whenReady().then(() => {
+  startMarket();
   createWindow();
   setupUpdater();
   app.on('activate', () => {
