@@ -1,0 +1,40 @@
+name: Vantage bauen und veröffentlichen
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: false
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Abhängigkeiten installieren
+        run: npm install --no-audit --no-fund
+
+      - name: Engine testen
+        run: npm test
+
+      - name: Bauen und als Release veröffentlichen
+        run: npx electron-builder --win --publish always
+
+      - name: Setup-Datei zusätzlich als Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vantage-Windows
+          path: |
+            dist/*.exe
+            dist/latest.yml
+          if-no-files-found: error
