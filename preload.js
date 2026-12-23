@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('vantage', {
   search: (q) => ipcRenderer.invoke('search', { q }),
   flow: (symbol) => ipcRenderer.invoke('flow', { symbol }),
   calendar: () => ipcRenderer.invoke('calendar'),
+  liveCrypto: (symbols) => ipcRenderer.invoke('live-crypto', { symbols }),
+  liveOne: (symbol) => ipcRenderer.invoke('live-one', { symbol }),
   marketGet: () => ipcRenderer.invoke('market-get'),
   marketRefresh: () => ipcRenderer.invoke('market-refresh'),
   onMarket: (fn) => ipcRenderer.on('market', (_e, p) => fn(p)),

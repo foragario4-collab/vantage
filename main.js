@@ -86,6 +86,7 @@ async function yahooChart(symbol, interval, range) {
       currency: m.currency || '',
       exchange: m.fullExchangeName || m.exchangeName || '',
       price: m.regularMarketPrice,
+      priceTime: m.regularMarketTime,
       source: 'Yahoo Finance',
     },
   };
@@ -549,6 +550,40 @@ function startMarket() {
   });
   market.start().catch(() => {});
 }
+// ---------- Live-Kurse: Coins gebündelt, übrige Werte einzeln ----------
+ipcMain.handle('live-crypto', async (_e, { symbols }) => {
+  try {
+    const known = new Set((market ? market.universe : []).filter((u) => u.cls === 'crypto').map((u) => u.symbol));
+    const list = symbols.filter((x) => known.has(x)).slice(0, 80);
+    if (!list.length) return { ok: true, data: {} };
+    const out = {};
+    if (DEMO) {
+      for (const x of list) out[x] = demoChart(x, '1d').meta.price * (1 + (Math.random() - 0.5) / 500);
+      return { ok: true, data: out };
+    }
+    const q = encodeURIComponent(JSON.stringify(list.map(binanceSymbol)));
+    for (const r of await binanceGet(`/api/v3/ticker/price?symbols=${q}`)) {
+      const v = Number(r.price);
+      if (v > 0) out[r.symbol.slice(0, -4) + '-USD'] = v;
+    }
+    return { ok: true, data: out };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+});
+ipcMain.handle('live-one', async (_e, { symbol }) => {
+  try {
+    if (market && market.block.yahoo > Date.now()) return { ok: false, paused: true };
+    const d = DEMO ? demoChart(symbol, '1d') : await yahooChart(symbol, '1d', '1d');
+    if (!(d.meta.price > 0)) return { ok: false };
+    const price = DEMO ? d.meta.price * (1 + (Math.random() - 0.5) / 500) : d.meta.price;
+    return { ok: true, price, time: DEMO ? Date.now() : (d.meta.priceTime || 0) * 1000 };
+  } catch (err) {
+    const msg = String((err && err.message) || err);
+    if (/HTTP (429|999)/.test(msg) && market) market.block.yahoo = Math.max(market.block.yahoo, Date.now() + 60000);
+    return { ok: false, error: msg };
+  }
+});
 ipcMain.handle('market-get', () => (market ? market.snapshot() : { items: [], status: { total: 0, done: 0, busy: true } }));
 ipcMain.handle('market-refresh', () => (market && market.hot ? market.refresh() : 0));
 app.on('before-quit', () => { if (market) market.save(); });

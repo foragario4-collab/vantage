@@ -323,6 +323,8 @@
       if (cur.meta.exchange) parts.push(cur.meta.exchange);
       if (cur.meta.currency) parts.push(cur.meta.currency);
       parts.push('Quelle: ' + cur.meta.source);
+      const tt = live.trade.get(state.active);
+      if (tt) parts.push(`Letzter Handel ${fmtWhen(tt)}`);
     }
     $('h-sub').textContent = parts.join('  ·  ');
     const price = cur ? cur.candles[cur.candles.length - 1].c : q ? q.price : null;
@@ -552,9 +554,9 @@
       li.className = 'wl' + (w.symbol === state.active ? ' active' : '');
       li.innerHTML =
         `<div class="wl-name">${esc(w.name)}</div>` +
-        `<div class="wl-price">${q ? fmtPrice(q.price) : '—'}</div>` +
+        `<div class="wl-price" data-lp="${esc(w.symbol)}">${q ? fmtPrice(q.price) : '—'}</div>` +
         `<div class="wl-sym">${esc(w.symbol)}${s && s.signal ? pill(s.signal, s.signal === 'NEUTRAL' ? '–' : s.signal) : ''}</div>` +
-        `<div class="wl-chg ${chg == null ? '' : chg >= 0 ? 'up' : 'down'}">${chg == null ? '' : fmtPct(chg)}</div>` +
+        `<div data-lc="${esc(w.symbol)}" class="wl-chg ${chg == null ? '' : chg >= 0 ? 'up' : 'down'}">${chg == null ? '' : fmtPct(chg)}</div>` +
         '<button class="wl-del" title="Aus Watchlist entfernen">×</button>';
       li.addEventListener('click', () => selectSymbol(w.symbol));
       li.querySelector('.wl-del').addEventListener('click', (e) => {
@@ -619,7 +621,7 @@
     if (all || state.view === 'scanner') renderScanner();
   }
 
-  const STATUS_TXT = { go: 'Jetzt einsteigen', wait: 'Auf Rücksetzer warten', stop: 'Finger weg', old: 'Kurs nicht aktuell' };
+  const STATUS_TXT = { go: 'Jetzt einsteigen', wait: 'Auf Rücksetzer warten', stop: 'Finger weg', old: 'Kurs nicht aktuell', gone: 'Nicht mehr gültig' };
   const starsHtml = (n) => `<span class="stars" title="${n} von 5">${'★'.repeat(n)}<i>${'★'.repeat(5 - n)}</i></span>`;
   const CLASSES = [['all', 'Alle'], ['stock', 'Aktien'], ['crypto', 'Krypto'], ['etf', 'ETFs'], ['fx', 'Forex'], ['comm', 'Rohstoffe'], ['index', 'Indizes']];
   const CLS_LABEL = { stock: 'Aktie', crypto: 'Krypto', etf: 'ETF', fx: 'Forex', comm: 'Rohstoff', index: 'Index' };
@@ -635,13 +637,16 @@
     return m < 60 ? `geprüft vor ${m} Min.` : `geprüft vor ${Math.round(m / 60)} Std.`;
   }
 
+  const statusText = (r) => (r.st === 'wait' && r.dir < 0 ? 'Auf Anstieg warten' : STATUS_TXT[r.st]);
+
   /** Ampel: Wirtschaftstermine und Alter des Kurses gehen vor */
   function marketStatus(r, now) {
     if (highEvents(r.symbol, now - 15 * 60000, now + 90 * 60000).length) return 'stop';
-    if (now - r.t > 270 * 60000) return 'old';
+    if (r.dir > 0 ? r.price <= r.plan.sl : r.price >= r.plan.sl) return 'gone';
+    if (now - Math.max(r.t, r.liveAt || 0) > 270 * 60000) return 'old';
     return r.inZone ? 'go' : 'wait';
   }
-  const STATUS_RANK = { go: 30, wait: 0, old: -500, stop: -1000 };
+  const STATUS_RANK = { go: 30, wait: 0, old: -500, gone: -800, stop: -1000 };
 
   function marketList() {
     const now = Date.now();
@@ -676,8 +681,8 @@
     const rel = (v) => fmtPct(((v - p.entry) / p.entry) * 100);
     return `<div class="mcard ${r.st}" data-sym="${esc(r.symbol)}">
       <div class="mc-top"><div class="mc-name"><b title="${esc(r.name)}">${esc(r.name)}</b><span>${esc(r.symbol)} · ${CLS_LABEL[r.cls]}</span></div>${pill(r.signal)}</div>
-      <div class="mc-mid"><div class="mc-price"><b>${fmtPrice(ref)}</b><span class="${r.chg >= 0 ? 'up' : 'down'}">${fmtPct(r.chg)}</span></div>${sparkSvg(r.spark, r.dir)}</div>
-      <div class="mc-row">${starsHtml(r.stars)}<span class="ampel ${r.st}"><i></i>${r.st === 'wait' && r.dir < 0 ? 'Auf Anstieg warten' : STATUS_TXT[r.st]}</span></div>
+      <div class="mc-mid"><div class="mc-price"><b data-lp="${esc(r.symbol)}">${fmtPrice(ref)}</b><span class="${r.chg >= 0 ? 'up' : 'down'}">${fmtPct(r.chg)}</span></div>${sparkSvg(r.spark, r.dir)}</div>
+      <div class="mc-row">${starsHtml(r.stars)}<span class="ampel ${r.st}" data-ls="${esc(r.symbol)}"><i></i>${statusText(r)}</span></div>
       <div class="mc-zone"><span>${r.dir > 0 ? 'Kaufen zwischen' : 'Short zwischen'}</span><b>${fmtPrice(p.zoneLo, ref)} – ${fmtPrice(p.zoneHi, ref)}</b></div>
       <div class="mc-lv">
         <div><span>Stop <small>${rel(p.sl)}</small></span><b class="down">${fmtPrice(p.sl, ref)}</b></div>
@@ -787,11 +792,121 @@
   }
   function hideOverlay() { $('chart-overlay').classList.add('hidden'); }
 
+  // ---------- Live-Kurse ----------
+  const live = { okAt: 0, err: '', busyC: false, busyY: 0, turn: 0, activeAt: 0, trade: new Map() };
+
   function setLive(ok, msg) {
+    if (ok) { live.okAt = Date.now(); live.err = ''; } else live.err = msg || 'Keine Verbindung';
+    renderClock();
+  }
+
+  /** Uhr läuft jede Sekunde; daneben steht, wie alt der letzte Kurs wirklich ist */
+  function renderClock() {
     const el = $('live');
-    el.className = 'live ' + (ok ? 'ok' : 'err');
-    el.querySelector('span').textContent = ok ? `Live · ${clock(Date.now())}` : 'Keine Verbindung';
-    el.title = ok ? 'Kurse werden automatisch aktualisiert' : msg || '';
+    const now = Date.now();
+    const age = live.okAt ? Math.round((now - live.okAt) / 1000) : null;
+    const fresh = age != null && age <= 15;
+    el.className = 'live ' + (fresh ? 'ok' : live.okAt || live.err ? 'err' : '');
+    const txt = age == null ? (live.err ? 'Keine Verbindung' : 'Verbinde …')
+      : age <= 2 ? 'Live' : age < 60 ? `Kurs vor ${age} Sek.` : `Kurs vor ${Math.round(age / 60)} Min.`;
+    el.querySelector('span').textContent = `${clock(now)} · ${txt}`;
+    el.title = live.err || 'Krypto jede Sekunde, andere Werte alle paar Sekunden';
+  }
+
+  function visibleCards() {
+    const box = $('entry-scroll').getBoundingClientRect();
+    const out = [];
+    for (const c of $('mgrid').children) {
+      const r = c.getBoundingClientRect();
+      if (r.top > box.bottom) break;
+      if (r.bottom > box.top) out.push(c.dataset.sym);
+    }
+    return out;
+  }
+
+  function applyLive(sym, price, tradeTime) {
+    const q = state.quotes[sym];
+    const m = mk.items.get(sym);
+    const cur = state.current && state.current.symbol === sym ? state.current : null;
+    const before = cur ? cur.candles[cur.candles.length - 1].c : m ? m.price : q ? q.price : null;
+    const now = Date.now();
+    if (tradeTime) live.trade.set(sym, tradeTime);
+    if (q) { q.price = price; q.liveAt = now; }
+    if (m) {
+      if (m.price > 0) m.chg = ((1 + m.chg / 100) * (price / m.price) - 1) * 100;
+      m.price = price;
+      m.liveAt = now;
+      m.inZone = m.dir > 0 ? price <= m.plan.zoneHi : price >= m.plan.zoneLo;
+      m.st = marketStatus(m, now);
+    }
+    const key = CSS.escape(sym);
+    document.querySelectorAll(`[data-lp="${key}"]`).forEach((el) => {
+      const t = fmtPrice(price);
+      if (el.textContent === t) return;
+      el.textContent = t;
+      if (before == null || price === before) return;
+      el.classList.remove('tick-up', 'tick-down');
+      void el.offsetWidth;
+      el.classList.add(price > before ? 'tick-up' : 'tick-down');
+    });
+    if (q && q.prevClose) {
+      const chg = ((price - q.prevClose) / q.prevClose) * 100;
+      document.querySelectorAll(`[data-lc="${key}"]`).forEach((el) => {
+        el.textContent = fmtPct(chg);
+        el.className = 'wl-chg ' + (chg >= 0 ? 'up' : 'down');
+      });
+    }
+    if (m) {
+      document.querySelectorAll(`[data-ls="${key}"]`).forEach((el) => {
+        el.className = 'ampel ' + m.st;
+        el.innerHTML = '<i></i>' + statusText(m);
+        el.closest('.mcard').className = 'mcard ' + m.st;
+      });
+    }
+    if (cur) {
+      const k = cur.candles[cur.candles.length - 1];
+      if (now / 1000 < k.t + DUR[cur.tf]) {
+        k.c = price;
+        k.h = Math.max(k.h, price);
+        k.l = Math.min(k.l, price);
+        if (state.view === 'terminal') chart.draw();
+      }
+      renderHeader();
+    }
+  }
+
+  const isCoin = (sym) => /-USD$/.test(sym);
+
+  async function liveTick() {
+    renderClock();
+    if (document.hidden) return;
+    const cards = state.view === 'entry' ? visibleCards() : [];
+    const wl = state.wl.map((w) => w.symbol);
+    const want = [...new Set([...(state.view === 'terminal' ? [state.active] : []), ...cards, ...wl])];
+
+    const coins = want.filter(isCoin);
+    if (coins.length && !live.busyC) {
+      live.busyC = true;
+      API.liveCrypto(coins).then((r) => {
+        if (!r.ok) return;
+        const got = Object.keys(r.data);
+        got.forEach((x) => applyLive(x, r.data[x]));
+        if (got.length) setLive(true);
+      }).catch(() => {}).finally(() => { live.busyC = false; });
+    }
+
+    // Übrige Werte: höchstens eine Abfrage pro Sekunde, der offene Chart hat Vorrang
+    const rest = want.filter((x) => !isCoin(x));
+    if (!rest.length || live.busyY >= 2) return;
+    let sym;
+    if (state.view === 'terminal' && !isCoin(state.active) && Date.now() - live.activeAt > 1900) {
+      sym = state.active;
+      live.activeAt = Date.now();
+    } else sym = rest[live.turn++ % rest.length];
+    live.busyY++;
+    API.liveOne(sym).then((r) => {
+      if (r.ok) { applyLive(sym, r.price, r.time); setLive(true); } else if (r.error) live.err = r.error;
+    }).catch(() => {}).finally(() => { live.busyY--; });
   }
 
   async function loadActive(silent) {
@@ -836,7 +951,10 @@
     for (let i = 0; i < list.length; i += 4) {
       await Promise.all(list.slice(i, i + 4).map(async (w) => {
         const r = await API.quote(w.symbol);
-        if (r.ok) state.quotes[w.symbol] = r.data;
+        if (!r.ok) return;
+        const old = state.quotes[w.symbol];
+        const keep = old && old.liveAt > Date.now() - 60000;
+        state.quotes[w.symbol] = keep ? { ...r.data, price: old.price, liveAt: old.liveAt } : r.data;
       }));
     }
     renderWatchlist();
@@ -1177,6 +1295,7 @@
   Promise.race([loadCalendar(), sleep(5000)]).then(() => runScan());
   setInterval(loadCalendar, 30 * 60000);
 
+  setInterval(liveTick, 1000);
   setInterval(() => loadActive(true), 30000);
   setInterval(refreshQuotes, 60000);
   setInterval(runScan, 5 * 60000);
